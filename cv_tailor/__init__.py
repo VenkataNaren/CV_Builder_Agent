@@ -1,0 +1,1 @@
+"""CV Tailor CLI package."""
