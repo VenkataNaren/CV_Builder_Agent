@@ -208,6 +208,8 @@ def write_initial_draft(
     contact.education = [dict(e) for e in education]
 
     # --- Model lightly rephrases/reorders bullets per role (one call per role) ---
+    import logging
+    logger = logging.getLogger("cv_tailor.write")
     client = get_client()
     for role in contact.experience:
         if not role.bullets:
@@ -251,9 +253,12 @@ def write_initial_draft(
                     )
                 )
             role.bullets = new_bullets
-        except Exception:
-            # If rephrase fails, keep original bullets
-            pass
+        except Exception as exc:
+            # If rephrase fails, keep original bullets but log the failure
+            logger.warning(
+                "Rephrase failed for role %s at %s: %s. Keeping original bullets.",
+                role.job_title, role.employer, exc
+            )
 
     return contact
 

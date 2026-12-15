@@ -12,16 +12,19 @@ Reads ``jobs/<job_name>.txt`` and writes ``output/<name>.match.json``.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sys
 from pathlib import Path
 from typing import Any
 
 from cv_tailor.schemas import JobAnalysis, TailoringPlan
-from llm import get_client, parse_json_response
+from llm import get_client, parse_json_response, LLMError
 
 JOBS_DIR = Path("jobs")
 OUTPUT_DIR = Path("output")
+
+logger = logging.getLogger("cv_tailor.match")
 
 
 def load_cv() -> dict[str, Any]:
@@ -51,13 +54,15 @@ def extract_requirements(client, job_text: str) -> JobAnalysis:
 
 def compute_emphasis(
     job_analysis: JobAnalysis, cv: dict[str, Any]
-) -> dict[str, Any]:
+) -> TailoringPlan:
     """Compute ordering/emphasis from job requirements vs CV content.
 
-    Returns a plan with:
+    Returns a TailoringPlan with:
     - skill_category_order: category keys sorted by relevance
     - experience_order: role indices sorted by relevance (newest first for ties)
     - keyword_terms: set of keywords to emphasize
+    - category_scores: relevance score per skill category
+    - role_scores: relevance score per experience role index
     """
     req_terms = set()
     for s in job_analysis.must_have_skills:
@@ -93,16 +98,16 @@ def compute_emphasis(
         reverse=True,
     )
 
-    return {
-        "skill_category_order": skill_category_order,
-        "experience_order": experience_order,
-        "keyword_terms": sorted(req_terms),
-        "category_scores": category_scores,
-        "role_scores": role_scores,
-    }
+    return TailoringPlan(
+        skill_category_order=skill_category_order,
+        experience_order=experience_order,
+        keyword_terms=sorted(req_terms),
+        category_scores=category_scores,
+        role_scores=role_scores,
+    )
 
 
-def match_job(name: str) -> tuple[JobAnalysis, dict[str, Any]]:
+def match_job(name: str) -> tuple[JobAnalysis, TailoringPlan]:
     """Analyze job ad and compute tailoring plan."""
     job_path = JOBS_DIR / f"{name}.txt"
     if not job_path.is_file():
@@ -113,20 +118,38 @@ def match_job(name: str) -> tuple[JobAnalysis, dict[str, Any]]:
         raise ValueError(f"Job ad is empty: {job_path}")
 
     client = get_client()
-    job_analysis = extract_requirements(client, job_text)
+    try:
+        job_analysis = extract_requirements(client, job_text)
+    except LLMError as exc:
+        logger.warning(
+            "Match model failed after retries; using empty analysis. Reason: %s",
+            exc,
+        )
+        print(
+            "[cv_tailor] Match model failed; using empty requirements. "
+            f"Reason: {exc}",
+        )
+        job_analysis = JobAnalysis(
+            must_have_skills=[],
+            nice_to_have_skills=[],
+            keywords=[],
+            seniority="",
+            minimum_years=None,
+            source_file=job_path.name,
+        )
     cv = load_cv()
     plan = compute_emphasis(job_analysis, cv)
 
     return job_analysis, plan
 
 
-def save_match(name: str, job_analysis: JobAnalysis, plan: dict[str, Any]) -> Path:
+def save_match(name: str, job_analysis: JobAnalysis, plan: TailoringPlan) -> Path:
     """Save match result to output/<name>.match.json."""
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     out_path = OUTPUT_DIR / f"{name}.match.json"
     data = {
         "job_analysis": job_analysis.model_dump(),
-        "plan": plan,
+        "plan": plan.model_dump(),
     }
     out_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
     return out_path

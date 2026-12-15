@@ -20,8 +20,8 @@ from pathlib import Path
 
 from cv_tailor.match import match_job, save_match
 from cv_tailor.progress import LOG_DIR, PipelineProgress, setup_logging
-from cv_tailor.render import render
-from cv_tailor.schemas import MatchResult, JobAnalysis, TailoringPlan
+from cv_tailor.render import SKILL_CATEGORY_LABELS, render
+from cv_tailor.schemas import MatchResult, JobAnalysis, TailoringPlan, Gap
 from cv_tailor.write import load_cv, save_draft, write_initial_draft
 from cv_tailor.verify import review_draft
 
@@ -30,6 +30,79 @@ from llm import get_client, parse_json_response  # noqa: E402
 
 def job_name_from_path(path: str) -> str:
     return Path(path).stem
+
+
+def _cv_terms(cv_data: dict) -> set[str]:
+    """Collect lowercased searchable terms from the CV source of truth.
+
+    Technical skills, job titles and employers are the evidence that supports
+    a job-ad keyword. Personal information is deliberately excluded.
+    """
+    terms: set[str] = set()
+    for cat_items in cv_data.get("technical_skills", {}).values():
+        for item in cat_items:
+            terms.add(item.lower())
+            terms.update(item.lower().split())
+    for exp in cv_data.get("professional_experience", []):
+        terms.add(exp.get("job_title", "").lower())
+        terms.add(exp.get("employer", "").lower())
+        for bullet in exp.get("responsibilities_and_achievements", []):
+            terms.update(bullet.lower().split())
+    return {t for t in terms if t}
+
+
+def _keyword_supported(keyword: str, cv_terms: set[str]) -> bool:
+    """Return True if the keyword (or any of its words) is in the CV evidence."""
+    key = keyword.lower()
+    if key in cv_terms:
+        return True
+    return any(word in cv_terms for word in key.split())
+
+
+def _print_keyword_report(
+    job_analysis, cv_data: dict, gap_list: list, console
+) -> None:
+    """Report keyword coverage: matched, CV-supported but missing from ad,
+    and unsupported gaps. Never adds unsupported keywords."""
+    cv_terms = _cv_terms(cv_data)
+    job_keywords = [k for k in job_analysis.keywords if k]
+
+    supported: list[str] = []
+    unsupported: list[str] = []
+    for kw in job_keywords:
+        if _keyword_supported(kw, cv_terms):
+            supported.append(kw)
+        else:
+            unsupported.append(kw)
+
+    # CV skills that the ad does not ask for (supported by JSON, missing from ad).
+    cv_skills: list[str] = []
+    for cat_items in cv_data.get("technical_skills", {}).values():
+        cv_skills.extend(cat_items)
+    cv_skills = sorted({s for s in cv_skills if s})
+    ad_keyword_terms = set()
+    for kw in job_keywords:
+        ad_keyword_terms.update(kw.lower().split())
+    cv_supported_missing = [
+        s for s in cv_skills if s.lower() not in ad_keyword_terms
+    ]
+
+    console.print("[bold]Keyword report[/bold]")
+    console.print(
+        f"  Job ad keywords: {len(job_keywords)}  "
+        f"supported by CV: {len(supported)}  "
+        f"unsupported gaps: {len(unsupported)}"
+    )
+    if supported:
+        console.print("  [green]Supported by CV:[/green] " + ", ".join(supported))
+    if unsupported:
+        console.print("  [red]Unsupported gaps (not in CV):[/red] "
+                      + ", ".join(unsupported))
+    if cv_supported_missing:
+        console.print(
+            "  [dim]CV-supported but not asked for by ad:[/dim] "
+            + ", ".join(cv_supported_missing)
+        )
 
 
 def _check_docx_contents(docx_path: Path, cv_data: dict, name: str) -> list[str]:
@@ -60,7 +133,7 @@ def _check_docx_contents(docx_path: Path, cv_data: dict, name: str) -> list[str]
     # Check every skill category heading
     tech_skills = cv_data.get("technical_skills", {})
     for cat_key in tech_skills:
-        heading = " ".join(w.capitalize() for w in cat_key.split("_"))
+        heading = SKILL_CATEGORY_LABELS.get(cat_key, cat_key)
         if heading not in all_text:
             missing.append(f"skill category: {heading}")
 
@@ -81,13 +154,12 @@ def _check_docx_contents(docx_path: Path, cv_data: dict, name: str) -> list[str]
 
 
 def run_flow(job_file: str, verbose: bool = False) -> int:
-    logger = setup_logging(verbose=verbose)
+    logger, progress_logger_filters = setup_logging(verbose=verbose)
     progress = PipelineProgress(logger=logger)
     name = job_name_from_path(job_file)
 
     matched = 0
     gaps = 0
-    removed = 0
 
     try:
         # --- Step 1: Analyse ---
@@ -95,6 +167,10 @@ def run_flow(job_file: str, verbose: bool = False) -> int:
         from cv_tailor.analyse import build_prompt
 
         cv_data = load_cv()
+        # Redact only exact personal_information values in log output.
+        pi = cv_data.get("personal_information", {})
+        for f in progress_logger_filters:
+            f.set_pii_values(pi)
         job_text = Path(job_file).read_text(encoding="utf-8")
         client = get_client()
         analysis = parse_json_response(
@@ -117,8 +193,6 @@ def run_flow(job_file: str, verbose: bool = False) -> int:
         progress.start_step("match", "Match requirements to CV evidence")
         job_analysis, plan = match_job(name)
         save_match(name, job_analysis, plan)
-        match_result = MatchResult(job_analysis=job_analysis, plan=plan)
-        gaps = len(match_result.job_analysis.must_have_skills)  # gaps computed below
         # Gaps: requirements not found in CV at all
         cv_skills = set()
         for cat_items in cv_data.get("technical_skills", {}).values():
@@ -132,19 +206,19 @@ def run_flow(job_file: str, verbose: bool = False) -> int:
                 gap_list.append(req)
         gaps = len(gap_list)
         matched = len(job_analysis.must_have_skills) + len(job_analysis.nice_to_have_skills) + len(job_analysis.keywords)
+        match_result = MatchResult(job_analysis=job_analysis, plan=plan, gaps=[
+            Gap(requirement=g, reason="No matching evidence found in CV.") for g in gap_list
+        ])
         progress.finish_step(
             "match", success=True, message=f"{matched} matched, {gaps} gaps"
         )
 
         # --- Step 3: Write ---
         progress.start_step("write", "Draft tailored CV")
-        match_result_for_write = MatchResult(job_analysis=job_analysis, plan=plan)
-        draft = write_initial_draft(match_result_for_write, cv_data)
-        # Add any years-of-experience gaps from the write step to the gap list.
-        for g in match_result_for_write.gaps:
-            if g.requirement not in gap_list:
-                gap_list.append(g.requirement)
-        gaps = len(gap_list)
+        # Use the same match_result (which already has gaps from match step).
+        # write_initial_draft will append years-of-experience gaps to match_result.gaps.
+        draft = write_initial_draft(match_result, cv_data)
+        gaps = len(match_result.gaps)
         save_draft(draft, name)
         progress.finish_step(
             "write",
@@ -155,20 +229,21 @@ def run_flow(job_file: str, verbose: bool = False) -> int:
         # --- Step 4: Review ---
         progress.start_step("review", "Review and refine draft", total=3)
         cv = load_cv()
-        draft = review_draft(cv, draft)
+        draft, model_reviewed = review_draft(cv, draft)
         save_draft(draft, name)
 
-        # Count reverted bullets
-        reverted = 0
-        for role in draft.experience:
-            for b in role.bullets:
-                if b.text == b.source_text:
-                    pass  # original
-        progress.finish_step(
-            "review",
-            success=True,
-            message="bullets reverted to source if issues found",
-        )
+        if model_reviewed:
+            progress.finish_step(
+                "review",
+                success=True,
+                message="review completed; high-severity issues reverted to source",
+            )
+        else:
+            progress.finish_step(
+                "review",
+                success=False,
+                message="model review unavailable; original bullets kept",
+            )
 
         # --- Step 5: Render ---
         progress.start_step("render", "Render CV to .docx")
@@ -199,6 +274,11 @@ def run_flow(job_file: str, verbose: bool = False) -> int:
         for g in gap_list:
             lines.append(f"- {g}: No matching evidence found in CV.")
         gap_path.write_text("\n".join(lines), encoding="utf-8")
+
+        # --- Keyword report: which job ad keywords appear in the CV,
+        # which are supported by the CV JSON but missing from the ad,
+        # and which are unsupported gaps. Never add unsupported keywords. ---
+        _print_keyword_report(job_analysis, cv_data, gap_list, progress.console)
 
         # --- Removed/reverted report ---
         removed_path = Path("output") / f"{name}.removed.txt"
