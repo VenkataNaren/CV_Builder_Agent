@@ -36,12 +36,40 @@ NVIDIA_MODEL = os.getenv("NVIDIA_MODEL")
 
 BASE_URL = "https://integrate.api.nvidia.com/v1"
 
-# Client-level timeouts and retries. The OpenAI SDK automatically retries
-# transient transport failures up to max_retries times.
+# Client-level timeouts. The OpenAI SDK's internal retries are disabled
+# (max_retries=0); llm.py handles application-level retries explicitly so each
+# attempt can be logged.
 REQUEST_TIMEOUT = 60.0
-MAX_RETRIES = 3
+MAX_RETRIES = 0
+MAX_LLM_RETRIES = 3
+RETRY_BACKOFF_BASE = 1.0  # seconds
 
 T = TypeVar("T", bound=BaseModel)
+
+
+def _sleep_on_ratelimit(exc: Exception, attempt: int) -> None:
+    """Sleep before the next retry attempt.
+
+    For RateLimitError, honor the Retry-After header when present; otherwise
+    use exponential backoff (base * 2^(attempt-1)).
+    """
+    retry_after = None
+    try:
+        retry_after = getattr(exc, "retry_after", None) or getattr(
+            exc, "headers", {}
+        ).get("retry-after")
+    except Exception:
+        retry_after = None
+
+    if retry_after is not None:
+        try:
+            sleep_for = float(retry_after)
+        except (TypeError, ValueError):
+            sleep_for = RETRY_BACKOFF_BASE * (2 ** (attempt - 1))
+    else:
+        sleep_for = RETRY_BACKOFF_BASE * (2 ** (attempt - 1))
+
+    time.sleep(sleep_for)
 
 
 class LLMError(RuntimeError):
@@ -76,46 +104,57 @@ def chat_completion(
 ) -> str:
     """Request a chat completion and return the raw text content.
 
-    Transport-level timeouts and retries are handled by the OpenAI client.
+    Application-level retries are handled here (the SDK client has
+    max_retries=0). Each attempt is logged.
     """
     model = model or NVIDIA_MODEL
     if not model:
         raise LLMError("NVIDIA_MODEL is not set in .env")
 
-    start = time.monotonic()
-    retries = 0
-    try:
-        response = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
-    except (APITimeoutError, APIConnectionError, RateLimitError) as exc:
+    last_exc: Exception | None = None
+    for attempt in range(1, MAX_LLM_RETRIES + 1):
+        start = time.monotonic()
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        except (APITimeoutError, APIConnectionError, RateLimitError) as exc:
+            duration = time.monotonic() - start
+            last_exc = exc
+            logger.warning(
+                "Model call failed: step=%s model=%s attempt=%d/%d duration=%.2fs error=%s",
+                step, model, attempt, MAX_LLM_RETRIES, duration, type(exc).__name__,
+            )
+            if attempt < MAX_LLM_RETRIES:
+                if isinstance(exc, RateLimitError):
+                    _sleep_on_ratelimit(exc, attempt)
+                else:
+                    time.sleep(RETRY_BACKOFF_BASE * (2 ** (attempt - 1)))
+                continue
+            raise LLMError(f"LLM call failed after {MAX_LLM_RETRIES} attempts: {exc}") from exc
+
         duration = time.monotonic() - start
-        logger.warning(
-            "Model call failed: step=%s model=%s duration=%.2fs retries=%d error=%s",
-            step, model, duration, retries, type(exc).__name__,
-        )
-        raise LLMError(f"LLM call failed: {exc}") from exc
+        usage = getattr(response, "usage", None)
+        token_usage = None
+        if usage is not None:
+            token_usage = {
+                "prompt": getattr(usage, "prompt_tokens", 0),
+                "completion": getattr(usage, "completion_tokens", 0),
+                "total": getattr(usage, "total_tokens", 0),
+            }
 
-    duration = time.monotonic() - start
-    usage = getattr(response, "usage", None)
-    token_usage = None
-    if usage is not None:
-        token_usage = {
-            "prompt": getattr(usage, "prompt_tokens", 0),
-            "completion": getattr(usage, "completion_tokens", 0),
-            "total": getattr(usage, "total_tokens", 0),
-        }
+        # Log model call without leaking prompts or responses
+        log_model_call(logger, step or "unknown", model, duration, 0, bullet_id, token_usage)
 
-    # Log model call without leaking prompts or responses
-    log_model_call(logger, step or "unknown", model, duration, retries, bullet_id, token_usage)
+        content = response.choices[0].message.content
+        if not content:
+            raise LLMError("LLM returned an empty response")
+        return content
 
-    content = response.choices[0].message.content
-    if not content:
-        raise LLMError("LLM returned an empty response")
-    return content
+    raise LLMError(f"LLM call failed after {MAX_LLM_RETRIES} attempts: {last_exc}")
 
 
 def parse_json_response(
@@ -132,6 +171,8 @@ def parse_json_response(
 
     The reply is parsed as JSON and validated against ``schema``. Any JSON
     decode or validation error is converted into an :class:`LLMError`.
+    Application-level retries are handled here (the SDK client has
+    max_retries=0). Each attempt is logged.
     """
     model = model or NVIDIA_MODEL
     if not model:
@@ -148,50 +189,60 @@ def parse_json_response(
         }
     )
 
-    start = time.monotonic()
-    retries = 0
-    try:
-        response = client.chat.completions.create(
-            model=model,
-            messages=json_messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            response_format={"type": "json_object"},
-        )
-    except (APITimeoutError, APIConnectionError, RateLimitError) as exc:
+    last_exc: Exception | None = None
+    for attempt in range(1, MAX_LLM_RETRIES + 1):
+        start = time.monotonic()
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=json_messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_format={"type": "json_object"},
+            )
+        except (APITimeoutError, APIConnectionError, RateLimitError) as exc:
+            duration = time.monotonic() - start
+            last_exc = exc
+            logger.warning(
+                "Model call failed: step=%s model=%s attempt=%d/%d duration=%.2fs error=%s",
+                step, model, attempt, MAX_LLM_RETRIES, duration, type(exc).__name__,
+            )
+            if attempt < MAX_LLM_RETRIES:
+                if isinstance(exc, RateLimitError):
+                    _sleep_on_ratelimit(exc, attempt)
+                else:
+                    time.sleep(RETRY_BACKOFF_BASE * (2 ** (attempt - 1)))
+                continue
+            raise LLMError(f"LLM call failed after {MAX_LLM_RETRIES} attempts: {exc}") from exc
+
         duration = time.monotonic() - start
-        logger.warning(
-            "Model call failed: step=%s model=%s duration=%.2fs retries=%d error=%s",
-            step, model, duration, retries, type(exc).__name__,
-        )
-        raise LLMError(f"LLM call failed: {exc}") from exc
+        usage = getattr(response, "usage", None)
+        token_usage = None
+        if usage is not None:
+            token_usage = {
+                "prompt": getattr(usage, "prompt_tokens", 0),
+                "completion": getattr(usage, "completion_tokens", 0),
+                "total": getattr(usage, "total_tokens", 0),
+            }
 
-    duration = time.monotonic() - start
-    usage = getattr(response, "usage", None)
-    token_usage = None
-    if usage is not None:
-        token_usage = {
-            "prompt": getattr(usage, "prompt_tokens", 0),
-            "completion": getattr(usage, "completion_tokens", 0),
-            "total": getattr(usage, "total_tokens", 0),
-        }
+        # Log model call without leaking prompts or responses
+        log_model_call(logger, step or "unknown", model, duration, 0, bullet_id, token_usage)
 
-    # Log model call without leaking prompts or responses
-    log_model_call(logger, step or "unknown", model, duration, retries, bullet_id, token_usage)
+        content = response.choices[0].message.content
+        if not content:
+            raise LLMError("LLM returned an empty response")
 
-    content = response.choices[0].message.content
-    if not content:
-        raise LLMError("LLM returned an empty response")
+        try:
+            data = json.loads(content)
+        except json.JSONDecodeError as exc:
+            raise LLMError(f"LLM returned invalid JSON: {exc}") from exc
 
-    try:
-        data = json.loads(content)
-    except json.JSONDecodeError as exc:
-        raise LLMError(f"LLM returned invalid JSON: {exc}") from exc
+        try:
+            return schema.model_validate(data)
+        except ValidationError as exc:
+            raise LLMError(f"LLM JSON failed schema validation: {exc}") from exc
 
-    try:
-        return schema.model_validate(data)
-    except ValidationError as exc:
-        raise LLMError(f"LLM JSON failed schema validation: {exc}") from exc
+    raise LLMError(f"LLM call failed after {MAX_LLM_RETRIES} attempts: {last_exc}")
 
 
 def test_connection(client: OpenAI | None = None) -> bool:

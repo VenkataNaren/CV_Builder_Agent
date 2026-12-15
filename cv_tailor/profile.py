@@ -260,6 +260,22 @@ Constraints:
 - working_approach: exactly 3 short points matching how the ad describes the role.
 - evidence: JSON paths into the CV that support each field (keys: focus, ai_engineering_summary, working_approach).
 
+Example reply:
+{{
+  "focus": "enterprise REST APIs, event-driven microservices and distributed systems",
+  "ai_engineering_summary": "Developing as an AI-native engineer, building multi-agent systems.",
+  "working_approach": [
+    "Takes ownership of technical outcomes.",
+    "Applies automated testing, CI/CD and code-quality practices.",
+    "Mentors engineers and shares knowledge across teams."
+  ],
+  "evidence": {{
+    "focus": ["professional_experience[0].responsibilities_and_achievements[0]"],
+    "ai_engineering_summary": ["training_and_enterprise_development_alignment.ai_native_engineering_and_agentic_workflows"],
+    "working_approach": ["professional_profile.working_approach"]
+  }}
+}}
+
 Return a single valid JSON object only. No markdown code fences, no extra text.
 
 JOB ANALYSIS:

@@ -56,14 +56,33 @@ class SanitizingFilter(logging.Filter):
         (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED_EMAIL]"),
         (re.compile(r"\b\d{3,4}[\s-]\d{3}[\s-]\d{3,4}\b"), "[REDACTED_PHONE]"),
         (re.compile(r"https?://www\.linkedin\.com/in/[A-Za-z0-9\-_]+"), "[REDACTED_LINKEDIN]"),
-        # Redact full names (two capitalized words)
-        (re.compile(r"\b[A-Z][a-z]+\s[A-Z][a-z]+\b"), "[REDACTED_NAME]"),
     ]
 
     _SENSITIVE_KEYS = {
         "api_key", "nvidia_api_key", "prompt", "model_response", "completion",
         "cv_text", "cv_json", "job_ad", "job_text", "messages", "content",
     }
+
+    def __init__(self):
+        super().__init__()
+        # Exact whole-word patterns for personal_information values (full name, etc.)
+        self._pii_patterns: list[tuple[re.Pattern, str]] = []
+
+    def set_pii_values(self, values: dict[str, str]) -> None:
+        """Build whole-word redaction patterns for exact personal_information values.
+
+        Only exact values (e.g. the full name) are redacted, never arbitrary
+        capitalized words like "Internet" or "Java Technologies".
+        """
+        self._pii_patterns = []
+        seen: set[str] = set()
+        for key, value in values.items():
+            if not value or key in seen:
+                continue
+            seen.add(key)
+            # Whole-word match on the exact value; escape regex metacharacters.
+            pattern = re.compile(r"\b" + re.escape(value) + r"\b")
+            self._pii_patterns.append((pattern, "[REDACTED]"))
 
     def filter(self, record: logging.LogRecord) -> bool:
         record.msg = self._sanitize(record.msg)
@@ -79,6 +98,8 @@ class SanitizingFilter(logging.Filter):
 
     def _sanitize(self, text: str) -> str:
         for pattern, replacement in self._SECRET_PATTERNS:
+            text = pattern.sub(replacement, text)
+        for pattern, replacement in self._pii_patterns:
             text = pattern.sub(replacement, text)
         return text
 
@@ -110,7 +131,8 @@ def setup_logging(verbose: bool = False) -> logging.Logger:
         markup=False,
     )
     console_handler.setLevel(logging.DEBUG if verbose else logging.INFO)
-    console_handler.addFilter(SanitizingFilter())
+    console_filter = SanitizingFilter()
+    console_handler.addFilter(console_filter)
     logger.addHandler(console_handler)
 
     # File handler
@@ -121,7 +143,8 @@ def setup_logging(verbose: bool = False) -> logging.Logger:
     file_formatter = logging.Formatter(
         "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
     )
-    file_handler.addFilter(SanitizingFilter())
+    file_filter = SanitizingFilter()
+    file_handler.addFilter(file_filter)
     logger.addHandler(file_handler)
 
     # Silence noisy third-party loggers
@@ -129,7 +152,7 @@ def setup_logging(verbose: bool = False) -> logging.Logger:
         logging.getLogger(name).setLevel(logging.WARNING)
 
     logger.debug("Logging initialised. Log file: %s", log_file)
-    return logger
+    return logger, [console_filter, file_filter]
 
 
 def format_exception(exc: BaseException) -> str:

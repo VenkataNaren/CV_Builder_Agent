@@ -19,23 +19,21 @@ from cv_tailor.schemas import JobAnalysis
 
 JOBS_DIR = Path("jobs")
 OUTPUT_DIR = Path("output")
+PROMPTS_DIR = Path("prompts")
+
+
+def _load_prompt(name: str) -> str:
+    """Load a prompt rules file from ``prompts/``."""
+    return (PROMPTS_DIR / f"{name}.md").read_text(encoding="utf-8")
 
 
 def build_prompt(job_text: str) -> str:
-    """Build the instruction prompt sent to the LLM for one job ad."""
-    return f"""You are analysing a job advertisement. Extract the following fields from the job ad text below. Only use information stated in the job ad; do not invent skills, requirements, seniority levels, or company details.
+    """Build the instruction prompt sent to the LLM for one job ad.
 
-Job ad:
-\"\"\"{job_text}\"\"\"
-
-Return a JSON object with:
-- must_have_skills: skills explicitly required (must-have)
-- nice_to_have_skills: skills listed as preferred / nice-to-have
-- keywords: important keywords and phrases from the ad
-- seniority: seniority level implied by the title and requirements (e.g., intern, junior, mid, senior, lead, staff, principal, director)
-- minimum_years: minimum years of experience stated in the ad (integer), or null if not stated
-
-If a field is not present, return an empty list, an empty string, or null."""
+    The rules come from ``prompts/analyse.md``; the job ad text is inserted
+    where the ``{job_text}`` placeholder appears.
+    """
+    return _load_prompt("analyse").replace("{job_text}", job_text)
 
 
 def analyse_job(name: str) -> JobAnalysis:

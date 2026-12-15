@@ -179,53 +179,76 @@ class _ModelResponse(BaseModel):
     issues: List[_ModelIssue] = Field(default_factory=list)
 
 
+class _BatchedModelIssue(BaseModel):
+    source_id: str = Field(default="")
+    issue_type: str = Field(default="unsupported_claim")
+    description: str = Field(default="")
+    severity: str = Field(default="low")
+
+
+class _BatchedModelResponse(BaseModel):
+    issues: List[_BatchedModelIssue] = Field(default_factory=list)
+
+
 def review_with_model(
     cv: dict[str, Any],
     role_bullets: list[RoleBullet],
 ) -> list[ReviewIssue]:
-    """Use the model to spot exaggeration and weak wording in rephrased bullets."""
+    """Use the model to spot exaggeration and weak wording in rephrased bullets.
+
+    Sends all bullets for a role in a single model call (one call per role)
+    instead of one call per bullet.
+    """
     issues: list[ReviewIssue] = []
     client = get_client()
 
-    for bullet in role_bullets:
-        if not bullet.text.strip():
-            continue
+    non_empty = [b for b in role_bullets if b.text.strip()]
+    if not non_empty:
+        return issues
+
+    bullet_entries = []
+    for bullet in non_empty:
         evidence = _navigate(cv, bullet.source_id)
         evidence_text = evidence if isinstance(evidence, str) else ""
-
-        prompt = (
-            "You are reviewing a single rephrased CV bullet against its source "
-            "evidence. Flag ONLY genuine exaggeration (claims stronger than the "
-            "source) or weak wording (hedging, vague, unsubstantiated). Do NOT "
-            "flag normal paraphrasing.\n\n"
+        bullet_entries.append(
             f"Source ID: {bullet.source_id}\n"
             f"Rephrased text: {bullet.text}\n"
-            f"Source evidence: {evidence_text}\n\n"
-            "Return a JSON object with an 'issues' array. Each issue has: "
-            "source_id, issue_type (exaggeration|weak_wording|unsupported_claim), "
-            "description, severity (high|low). If no issues, return empty array."
+            f"Source evidence: {evidence_text}\n"
         )
+    bullets_text = "\n---\n".join(bullet_entries)
 
-        try:
-            result = parse_json_response(
-                client=client,
-                messages=[{"role": "user", "content": prompt}],
-                schema=_ModelResponse,
-                step="review",
-                bullet_id=bullet.source_id,
-            )
-        except Exception:
-            continue
+    prompt = (
+        "You are reviewing rephrased CV bullets against their source evidence. "
+        "Flag ONLY genuine exaggeration (claims stronger than the source) or "
+        "weak wording (hedging, vague, unsubstantiated). Do NOT flag normal "
+        "paraphrasing.\n\n"
+        "For each bullet below, return any issues in the 'issues' array. "
+        "Each issue has: source_id, issue_type "
+        "(exaggeration|weak_wording|unsupported_claim), description, "
+        "severity (high|low). If no issues for a bullet, omit it. "
+        "If no issues at all, return an empty array.\n\n"
+        f"Bullets:\n{bullets_text}"
+    )
 
-        for issue in result.issues:
-            issues.append(
-                ReviewIssue(
-                    source_id=issue.source_id or bullet.source_id,
-                    issue_type=issue.issue_type,
-                    description=issue.description,
-                    severity=issue.severity,
-                )
+    try:
+        result = parse_json_response(
+            client=client,
+            messages=[{"role": "user", "content": prompt}],
+            schema=_BatchedModelResponse,
+            step="review",
+        )
+    except Exception:
+        return issues
+
+    for issue in result.issues:
+        issues.append(
+            ReviewIssue(
+                source_id=issue.source_id,
+                issue_type=issue.issue_type,
+                description=issue.description,
+                severity=issue.severity,
             )
+        )
 
     return issues
 
@@ -236,15 +259,18 @@ def apply_review(
 ) -> tuple[list[RoleBullet], list[ReviewIssue], list[str]]:
     """Apply code-based review to draft bullets.
 
-    Returns (revised_bullets, all_issues, source_ids_to_revert).
-    Reverts bullets with high-severity issues to source_text.
+    Returns (revised_bullets, all_issues, source_ids_to_revert, model_reviewed).
+    Reverts bullets with high-severity issues to source_text. ``model_reviewed``
+    is False when model-based review could not run for this role.
     """
     code_issues, code_revert = review_bullets(cv, draft_role_bullets)
 
+    model_reviewed = True
     try:
         model_issues = review_with_model(cv, draft_role_bullets)
     except Exception:
         model_issues = []
+        model_reviewed = False
 
     all_issues = code_issues + model_issues
     revert_ids = set(code_revert)
@@ -266,15 +292,21 @@ def apply_review(
         else:
             revised.append(b)
 
-    return revised, all_issues, list(revert_ids)
+    return revised, all_issues, list(revert_ids), model_reviewed
 
 
-def review_draft(cv: dict[str, Any], draft: TailoredCV) -> TailoredCV:
-    """Review all roles' bullets in the draft. Revert any that fail review."""
+def review_draft(cv: dict[str, Any], draft: TailoredCV) -> tuple[TailoredCV, bool]:
+    """Review all roles' bullets in the draft. Revert any that fail review.
+
+    Returns ``(draft, model_reviewed)`` where ``model_reviewed`` is True only
+    when model-based review completed for every role.
+    """
+    model_reviewed = True
     for role in draft.experience:
-        revised, _issues, _revert_ids = apply_review(cv, role.bullets)
+        revised, _issues, _revert_ids, role_reviewed = apply_review(cv, role.bullets)
         role.bullets = revised
-    return draft
+        model_reviewed = model_reviewed and role_reviewed
+    return draft, model_reviewed
 
 
 def _cv_evidence_text(cv: dict[str, Any]) -> str:

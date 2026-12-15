@@ -595,6 +595,97 @@ def test_skill_category_labels():
     assert _category_label("unknown_key") == "Unknown Key"
 
 
+def test_label_map_covers_every_cv_category():
+    """Every technical_skills category key has an explicit label."""
+    from cv_tailor.render import SKILL_CATEGORY_LABELS
+
+    cv = {
+        "technical_skills": {
+            "databases": ["Oracle"],
+            "programming_languages": ["Java"],
+            "internet_and_java_technologies": ["JSP"],
+            "application_servers": ["WebLogic"],
+            "web_servers": ["Apache"],
+            "front_end": ["HTML"],
+            "development_tools": ["Eclipse"],
+            "service_oriented_architecture_and_apis": ["Web Services"],
+            "source_control_and_configuration_management": ["SVN"],
+            "build_and_deployment_tools": ["Maven"],
+            "reporting_tools": ["Crystal"],
+            "ci_cd": ["Jenkins"],
+            "nosql": ["MongoDB"],
+            "messaging_and_event_driven": ["Kafka"],
+            "ai_and_agentic_engineering": ["Python"],
+            "containerization_and_orchestration": ["Docker"],
+            "testing": ["JUnit"],
+            "api_design_and_integration": ["OpenAPI"],
+        },
+    }
+    for cat_key in cv["technical_skills"]:
+        assert cat_key in SKILL_CATEGORY_LABELS, f"Missing label for {cat_key}"
+        label = SKILL_CATEGORY_LABELS[cat_key]
+        assert label and isinstance(label, str)
+        assert "_" not in label  # labels are readable, not snake_case
+
+
+def test_check_docx_uses_shared_label_map(tmp_path):
+    """_check_docx_contents uses SKILL_CATEGORY_LABELS, not its own title-case."""
+    from main import _check_docx_contents, SKILL_CATEGORY_LABELS
+    from docx import Document
+
+    cv = {
+        "professional_experience": [],
+        "education": [],
+        "technical_skills": {
+            "ci_cd": ["Jenkins"],
+            "nosql": ["MongoDB"],
+        },
+        "personal_skills": ["Mentoring"],
+    }
+    draft = TailoredCV(
+        name="Jane Tester",
+        headline="Senior Software Engineer",
+        profile_text="Experienced engineer.",
+        personal_skills=["Mentoring"],
+        skills=[
+            SkillCategory(heading="CI/CD", skills=["Jenkins"], relevance_score=1),
+            SkillCategory(heading="NoSQL", skills=["MongoDB"], relevance_score=1),
+        ],
+        experience=[],
+        ai_training=[],
+        education=[],
+        source_file="test.txt",
+    )
+    out = tmp_path / "label.docx"
+    render(draft, str(out))
+
+    missing = _check_docx_contents(out, cv, "test")
+    assert missing == [], f"Expected no missing items, got: {missing}"
+
+
+def test_redacts_only_exact_pii_values():
+    """SanitizingFilter redacts only exact personal_information values."""
+    import logging
+    from cv_tailor.progress import SanitizingFilter
+
+    f = SanitizingFilter()
+    f.set_pii_values({"full_name": "Venkata Narendra Kurapati"})
+
+    record = logging.LogRecord(
+        name="cv_tailor", level=logging.INFO, pathname="", lineno=0,
+        msg="Internet And Java Technologies are skills. Venkata Narendra Kurapati wrote this.",
+        args=(), exc_info=None,
+    )
+    f.filter(record)
+    msg = record.getMessage()
+    # Arbitrary capitalized words are NOT redacted
+    assert "Internet" in msg
+    assert "Java Technologies" in msg
+    # Exact full name IS redacted
+    assert "Venkata Narendra Kurapati" not in msg
+    assert "[REDACTED]" in msg
+
+
 def test_render_linkedin_hyperlink(tmp_path):
     """LinkedIn URL is rendered as a clickable w:hyperlink with the correct target."""
     from docx.oxml.ns import qn
@@ -629,3 +720,96 @@ def test_render_linkedin_hyperlink(tmp_path):
 
     # The hyperlink text should be the URL itself
     assert "narenrajgopal" in document_xml
+
+
+def test_profile_schema_requires_focus():
+    """TailoringProfile requires 'focus'; the prompt example matches the schema."""
+    from cv_tailor.profile import TailoringProfile
+
+    # focus is required
+    profile = TailoringProfile(
+        focus="enterprise REST APIs and microservices",
+        ai_engineering_summary="Developing as an AI-native engineer.",
+        working_approach=["A.", "B.", "C."],
+        evidence={},
+    )
+    assert profile.focus == "enterprise REST APIs and microservices"
+
+    # Missing focus raises validation error
+    from pydantic import ValidationError
+    try:
+        TailoringProfile(
+            ai_engineering_summary="",
+            working_approach=["A.", "B.", "C."],
+            evidence={},
+        )
+        assert False, "Expected ValidationError for missing focus"
+    except ValidationError:
+        pass
+
+
+def test_profile_opening_uses_default_role():
+    """profile_text_from_profile builds the opening sentence with DEFAULT_ROLE."""
+    from cv_tailor.profile import profile_text_from_profile, DEFAULT_ROLE
+
+    profile = TailoringProfile(
+        focus="enterprise REST APIs and microservices",
+        ai_engineering_summary="Developing as an AI-native engineer.",
+        working_approach=["Takes ownership.", "Applies testing.", "Mentors others."],
+        evidence={},
+    )
+    text = profile_text_from_profile(profile, 5)
+    assert text.startswith(
+        "Senior Software Engineer with 5+ years of software engineering experience building enterprise REST APIs and microservices."
+    )
+    assert DEFAULT_ROLE == "Senior Software Engineer"
+
+
+def test_ratelimit_sleep_uses_retry_after():
+    """RateLimitError with Retry-After header sleeps for that duration."""
+    from llm import _sleep_on_ratelimit, RETRY_BACKOFF_BASE
+    import time
+
+    class RateLimitWithHeader(Exception):
+        def __init__(self):
+            self.retry_after = "2.5"
+
+    start = time.monotonic()
+    _sleep_on_ratelimit(RateLimitWithHeader(), attempt=1)
+    elapsed = time.monotonic() - start
+    assert 2.4 <= elapsed <= 3.0, f"Expected ~2.5s sleep, got {elapsed}"
+
+
+def test_ratelimit_sleep_exponential_backoff():
+    """RateLimitError without Retry-After uses exponential backoff."""
+    from llm import _sleep_on_ratelimit, RETRY_BACKOFF_BASE
+    import time
+
+    class RateLimitNoHeader(Exception):
+        pass
+
+    start = time.monotonic()
+    _sleep_on_ratelimit(RateLimitNoHeader(), attempt=1)
+    elapsed1 = time.monotonic() - start
+    assert abs(elapsed1 - RETRY_BACKOFF_BASE) < 0.1
+
+    start = time.monotonic()
+    _sleep_on_ratelimit(RateLimitNoHeader(), attempt=2)
+    elapsed2 = time.monotonic() - start
+    assert abs(elapsed2 - RETRY_BACKOFF_BASE * 2) < 0.1
+
+    start = time.monotonic()
+    _sleep_on_ratelimit(RateLimitNoHeader(), attempt=3)
+    elapsed3 = time.monotonic() - start
+    assert abs(elapsed3 - RETRY_BACKOFF_BASE * 4) < 0.1
+
+
+def test_llm_client_has_no_internal_retries():
+    """OpenAI client has max_retries=0; llm.py handles retries explicitly."""
+    from llm import MAX_RETRIES, MAX_LLM_RETRIES, get_client
+
+    assert MAX_RETRIES == 0
+    assert MAX_LLM_RETRIES == 3
+
+    client = get_client()
+    assert client.max_retries == 0

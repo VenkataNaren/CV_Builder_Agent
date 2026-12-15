@@ -39,6 +39,12 @@ def test_sanitizing_filter_redacts_env_values():
 def test_sanitizing_filter_redacts_contact_details():
     """Name, email, phone, and LinkedIn are redacted from log messages."""
     f = SanitizingFilter()
+    f.set_pii_values({
+        "full_name": "Jane Doe",
+        "email": "jane.doe@example.com",
+        "phone": "0123 456 789",
+        "linkedin": "https://www.linkedin.com/in/janedoe/",
+    })
     record = logging.LogRecord(
         name="cv_tailor.write", level=logging.INFO, pathname="", lineno=0,
         msg=(
@@ -53,7 +59,7 @@ def test_sanitizing_filter_redacts_contact_details():
     assert "jane.doe@example.com" not in msg
     assert "0123 456 789" not in msg
     assert "linkedin.com/in/janedoe" not in msg
-    assert "[REDACTED_NAME]" in msg
+    assert "[REDACTED]" in msg
     assert "[REDACTED_EMAIL]" in msg
     assert "[REDACTED_PHONE]" in msg
     assert "[REDACTED_LINKEDIN]" in msg
@@ -62,6 +68,7 @@ def test_sanitizing_filter_redacts_contact_details():
 def test_sanitizing_filter_redacts_cv_text():
     """CV content with PII is not logged verbatim."""
     f = SanitizingFilter()
+    f.set_pii_values({"full_name": "John Smith"})
     record = logging.LogRecord(
         name="cv_tailor.match", level=logging.DEBUG, pathname="", lineno=0,
         msg="CV evidence from John Smith at Accenture: Built backend services.",
@@ -70,7 +77,7 @@ def test_sanitizing_filter_redacts_cv_text():
     f.filter(record)
     msg = record.getMessage()
     assert "John Smith" not in msg
-    assert "[REDACTED_NAME]" in msg
+    assert "[REDACTED]" in msg
 
 
 def test_sanitizing_filter_redacts_prompts_and_responses():
