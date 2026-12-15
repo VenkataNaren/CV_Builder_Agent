@@ -204,3 +204,103 @@ class MatchResult(BaseModel):
     job_analysis: JobAnalysis
     plan: TailoringPlan
     gaps: List[Gap] = Field(default_factory=list, description="Unmatched requirements.")
+
+
+# ===== ATS-friendly schemas =====
+
+class JobDescriptionKeywords(BaseModel):
+    """Structured keywords extracted from a job description."""
+
+    required_skills: List[str] = Field(
+        default_factory=list,
+        description="Skills explicitly required by the job."
+    )
+    preferred_skills: List[str] = Field(
+        default_factory=list,
+        description="Skills listed as preferred/nice-to-have."
+    )
+    tools_technologies: List[str] = Field(
+        default_factory=list,
+        description="Tools, frameworks, platforms, technologies mentioned."
+    )
+    job_title_keywords: List[str] = Field(
+        default_factory=list,
+        description="Job title and related role keywords."
+    )
+    certifications: List[str] = Field(
+        default_factory=list,
+        description="Required or preferred certifications."
+    )
+    methodologies: List[str] = Field(
+        default_factory=list,
+        description="Methodologies, practices (e.g., Agile, CI/CD, TDD)."
+    )
+    soft_skills: List[str] = Field(
+        default_factory=list,
+        description="Soft skills mentioned (communication, leadership, etc.)."
+    )
+    all_keywords: List[str] = Field(
+        default_factory=list,
+        description="Flattened list of all unique keywords for matching."
+    )
+
+
+class KeywordMatch(BaseModel):
+    """Result of matching a job keyword against CV evidence."""
+
+    keyword: str
+    matched: bool
+    cv_evidence: List[str] = Field(default_factory=list)
+    match_type: str = Field(description="exact | partial | acronym | none")
+
+
+class ATSMatchResult(BaseModel):
+    """Complete ATS matching result between job description and CV."""
+
+    job_keywords: JobDescriptionKeywords
+    keyword_matches: List[KeywordMatch]
+    matched_keywords: List[str]
+    missing_keywords: List[str]
+    match_score: float = Field(description="Percentage of job keywords found in CV (0-100)")
+    matched_count: int
+    total_count: int
+
+
+class ATSBullet(BaseModel):
+    """An ATS-optimized bullet: action + task + tool/tech + result."""
+
+    original_text: str
+    optimized_text: str
+    action_verb: str
+    tools_tech: List[str]
+    has_metric: bool
+    keywords_included: List[str]
+
+
+class ATSValidationResult(BaseModel):
+    """Result of validating a generated CV against ATS requirements."""
+
+    file_path: str
+    sections_found: List[str]
+    sections_missing: List[str]
+    sections_order_correct: bool
+    has_tables: bool
+    has_images: bool
+    has_columns: bool
+    has_header_footer_content: bool
+    font_consistent: bool
+    contact_in_body: bool
+    keyword_coverage_score: float
+    missing_keywords: List[str]
+    warnings: List[str]
+    passed: bool
+
+
+class ATSReport(BaseModel):
+    """Complete ATS report for a generated CV."""
+
+    cv_file: str
+    job_description_file: str
+    match_result: ATSMatchResult
+    validation_result: ATSValidationResult
+    optimized_bullets: List[ATSBullet]

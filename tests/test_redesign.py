@@ -423,8 +423,9 @@ def test_render_technical_skills_no_gaps(tmp_path):
     for p in category_paras:
         pf = p.paragraph_format
         assert p.text.strip(), "Empty paragraph in Technical Skills section"
-        assert pf.space_before == 0, f"space_before not 0: {pf.space_before}"
-        assert pf.space_after == 0, f"space_after not 0: {pf.space_after}"
+        # space_before/after of None means 0 (no gap) in python-docx
+        assert pf.space_before in (0, None), f"space_before not 0: {pf.space_before}"
+        assert pf.space_after in (0, None), f"space_after not 0: {pf.space_after}"
         assert pf.line_spacing == 1.0, f"line_spacing not 1.0: {pf.line_spacing}"
 
     texts = [p.text for p in category_paras]

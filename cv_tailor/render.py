@@ -1,18 +1,16 @@
-"""Render a TailoredCV to a .docx file using python-docx.
+"""Render a TailoredCV to an ATS-friendly .docx file using python-docx.
 
-Layout, in this order:
-1. personal_information, with professional_profile.headline under the name.
-2. Professional Profile: code-built from experience_summary, ai_engineering_summary and working_approach.
-3. Personal Skills: one bullet per item in personal_skills, original order.
-   Thin horizontal line (paragraph bottom border) after this section.
-4. Skills: all technical_skills categories with readable headings, one comma-separated line each.
-   Relevant categories and skills first; duplicates removed within a line.
-5. Experience: every entry in professional_experience, newest first, with job title,
-   employer, location and dates like "Oct 2022 - Jun 2024". All bullets kept.
-6. AI projects and training: from training_and_enterprise_development_alignment.
-7. Education.
+ATS-Friendly Layout (single column, standard sections, no tables/columns/images):
+1. Name (large, bold)
+2. Contact details in body (phone, email, LinkedIn)
+3. Professional Summary / Profile
+4. Technical Skills (categorized, comma-separated)
+5. Professional Experience (reverse chronological, with dates MMM YYYY)
+6. Education
+7. Certifications (if any)
+8. Projects (if any)
 
-Does not render document_type, version, source, or source_limitations.
+Standard fonts: Calibri 10-12pt. No headers/footers for key content.
 """
 
 from __future__ import annotations
@@ -102,157 +100,51 @@ def _add_hyperlink(doc, url: str, text: str, size: int = 9, color=None):
     return hyperlink
 
 
-def _add_heading(doc, text: str, size: int = 13, color=None, space_before: int = 10):
+def _add_heading(doc, text: str, size: int = 12, space_before: int = 12, space_after: int = 4):
+    """Add a standard ATS section heading."""
     p = doc.add_paragraph()
     p.space_before = Pt(space_before)
-    p.space_after = Pt(4)
+    p.space_after = Pt(space_after)
+    p.paragraph_format.line_spacing = 1.0
     run = p.add_run(text)
     run.bold = True
     run.font.size = Pt(size)
-    if color:
-        run.font.color.rgb = color
+    run.font.name = "Calibri"
+    run.font.color.rgb = RGBColor(0x1F, 0x4E, 0x79)  # Dark blue
     return p
 
 
 def _add_body_paragraph(doc, text: str, size: int = 10, bold: bool = False, space_after: int = 4):
     p = doc.add_paragraph()
     p.space_after = Pt(space_after)
+    p.paragraph_format.line_spacing = 1.15
     run = p.add_run(text)
     run.font.size = Pt(size)
+    run.font.name = "Calibri"
     run.bold = bold
     return p
 
 
-def _add_bullet(doc, text: str, size: int = 10, space_after: int = 2):
+def _add_bullet(doc, text: str, size: int = 10, space_after: int = 2, bold_prefix: str | None = None):
+    """Add a bullet point. Optionally bold a prefix (e.g., action verb)."""
     p = doc.add_paragraph(style="List Bullet")
     p.space_after = Pt(space_after)
-    run = p.add_run(text)
-    run.font.size = Pt(size)
+    p.paragraph_format.line_spacing = 1.15
+    p.paragraph_format.left_indent = Inches(0.25)
+
+    if bold_prefix and text.startswith(bold_prefix):
+        run = p.add_run(bold_prefix)
+        run.bold = True
+        run.font.size = Pt(size)
+        run.font.name = "Calibri"
+        run2 = p.add_run(text[len(bold_prefix):])
+        run2.font.size = Pt(size)
+        run2.font.name = "Calibri"
+    else:
+        run = p.add_run(text)
+        run.font.size = Pt(size)
+        run.font.name = "Calibri"
     return p
-
-
-def render(draft: TailoredCV, output_path: str | None = None) -> str:
-    """Build a .docx from the TailoredCV.
-
-    Returns the output path.
-    """
-    doc = Document()
-
-    # Set base font
-    style = doc.styles["Normal"]
-    style.font.name = "Calibri"
-    style.font.size = Pt(10)
-
-    # --- 1. Personal information + headline ---
-    name_p = doc.add_paragraph()
-    name_run = name_p.add_run(draft.name)
-    name_run.bold = True
-    name_run.font.size = Pt(18)
-
-    contact_parts = []
-    if draft.phone:
-        contact_parts.append(draft.phone)
-    if draft.email:
-        contact_parts.append(draft.email)
-    if draft.linkedin:
-        contact_parts.append(draft.linkedin)
-
-    cp = doc.add_paragraph()
-    cp.paragraph_format.space_after = Pt(2)
-    for i, part in enumerate(contact_parts):
-        if i > 0:
-            sep = cp.add_run(" | ")
-            sep.font.size = Pt(9)
-        if part.startswith("http"):
-            hyperlink = _add_hyperlink(doc, part, part, size=9)
-            cp._p.append(hyperlink)
-        else:
-            run = cp.add_run(part)
-            run.font.size = Pt(9)
-
-    if draft.headline:
-        hp = doc.add_paragraph()
-        hrun = hp.add_run(draft.headline)
-        hrun.bold = True
-        hrun.font.size = Pt(12)
-        hrun.font.color.rgb = RGBColor(0x1F, 0x4E, 0x79)
-
-    # --- 2. Professional Profile ---
-    if draft.profile_text:
-        _add_heading(doc, "Professional Profile", size=12, space_before=8)
-        _add_body_paragraph(doc, draft.profile_text, size=10)
-
-    # --- 3. Personal Skills ---
-    if draft.personal_skills:
-        _add_heading(doc, "Personal Skills", size=12, space_before=8)
-        for skill in draft.personal_skills:
-            _add_bullet(doc, skill, size=10, space_after=1)
-
-    # --- 4. Skills ---
-    if draft.skills:
-        _add_heading(doc, "Technical Skills", size=12, space_before=8)
-        for cat in draft.skills:
-            skills_line = ", ".join(cat.skills)
-            sp = doc.add_paragraph()
-            sp.paragraph_format.space_before = Pt(0)
-            sp.paragraph_format.space_after = Pt(0)
-            sp.paragraph_format.line_spacing = 1.0
-            hrun = sp.add_run(cat.heading + ": ")
-            hrun.bold = True
-            hrun.font.size = Pt(10)
-            srun = sp.add_run(skills_line)
-            srun.font.size = Pt(10)
-
-    # --- 5. Experience ---
-    if draft.experience:
-        _add_heading(doc, "Professional Experience", size=12, space_before=8)
-        for role in draft.experience:
-            # Role header: title, employer, location, dates
-            rp = doc.add_paragraph()
-            rp.space_before = Pt(6)
-            rp.space_after = Pt(2)
-            title_run = rp.add_run(f"{role.job_title}")
-            title_run.bold = True
-            title_run.font.size = Pt(10.5)
-            emp_run = rp.add_run(f" | {role.employer}")
-            emp_run.font.size = Pt(10.5)
-            loc_run = rp.add_run(f" | {role.location}")
-            loc_run.font.size = Pt(10.5)
-            start = _format_date(role.start_date)
-            end = _format_date(role.end_date)
-            date_run = rp.add_run(f" | {start} - {end}")
-            date_run.font.size = Pt(10.5)
-            date_run.italic = True
-
-            # Bullets
-            for bullet in role.bullets:
-                _add_bullet(doc, bullet.text, size=10, space_after=1)
-
-    # --- 6. AI training ---
-    if draft.ai_training:
-        _add_heading(doc, "AI Engineering & Agentic Workflows", size=12, space_before=8)
-        for item in draft.ai_training:
-            _add_bullet(doc, item, size=10, space_after=1)
-
-    # --- 6. Education ---
-    if draft.education:
-        _add_heading(doc, "Education", size=12, space_before=8)
-        for edu in draft.education:
-            ep = doc.add_paragraph()
-            ep.space_after = Pt(2)
-            eq_run = ep.add_run(f"{edu.get('qualification', '')}")
-            eq_run.bold = True
-            eq_run.font.size = Pt(10)
-            inst_run = ep.add_run(f" — {edu.get('institution', '')}")
-            inst_run.font.size = Pt(10)
-            loc_run = ep.add_run(f" ({edu.get('location', '')})")
-            loc_run.font.size = Pt(10)
-
-    if output_path is None:
-        output_path = "output/tailored_cv.docx"
-
-    doc.save(output_path)
-    return output_path
 
 
 def _format_date(ym: str) -> str:
@@ -268,3 +160,206 @@ def _format_date(ym: str) -> str:
         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ]
     return f"{months[month - 1]} {year}"
+
+
+def render(draft: TailoredCV, output_path: str | None = None) -> str:
+    """Build an ATS-friendly .docx from the TailoredCV.
+
+    Returns the output path.
+    """
+    doc = Document()
+
+    # Configure default style - Calibri 10pt
+    style = doc.styles["Normal"]
+    style.font.name = "Calibri"
+    style.font.size = Pt(10)
+    style.paragraph_format.space_after = Pt(4)
+    style.paragraph_format.line_spacing = 1.15
+
+    # Configure List Bullet style
+    bullet_style = doc.styles["List Bullet"]
+    bullet_style.font.name = "Calibri"
+    bullet_style.font.size = Pt(10)
+    bullet_style.paragraph_format.space_after = Pt(2)
+    bullet_style.paragraph_format.line_spacing = 1.15
+    bullet_style.paragraph_format.left_indent = Inches(0.25)
+
+    # Remove headers/footers (ATS best practice)
+    for section in doc.sections:
+        section.header.is_linked_to_previous = False
+        section.footer.is_linked_to_previous = False
+        # Clear header/footer content
+        for p in section.header.paragraphs:
+            p.clear()
+        for p in section.footer.paragraphs:
+            p.clear()
+
+    # --- 1. Name ---
+    name_p = doc.add_paragraph()
+    name_p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    name_p.space_after = Pt(2)
+    name_run = name_p.add_run(draft.name)
+    name_run.bold = True
+    name_run.font.size = Pt(18)
+    name_run.font.name = "Calibri"
+    name_run.font.color.rgb = RGBColor(0x1F, 0x4E, 0x79)
+
+    # --- 2. Contact details in body ---
+    contact_parts = []
+    if draft.phone:
+        contact_parts.append(draft.phone)
+    if draft.email:
+        contact_parts.append(draft.email)
+    if draft.linkedin:
+        contact_parts.append(draft.linkedin)
+
+    if contact_parts:
+        cp = doc.add_paragraph()
+        cp.space_after = Pt(6)
+        cp.paragraph_format.line_spacing = 1.0
+        for i, part in enumerate(contact_parts):
+            if i > 0:
+                sep = cp.add_run("  |  ")
+                sep.font.size = Pt(9)
+                sep.font.name = "Calibri"
+            if part.startswith("http"):
+                hyperlink = _add_hyperlink(doc, part, part, size=9)
+                cp._p.append(hyperlink)
+            else:
+                run = cp.add_run(part)
+                run.font.size = Pt(9)
+                run.font.name = "Calibri"
+
+    # --- 3. Professional Summary ---
+    if draft.profile_text:
+        _add_heading(doc, "Professional Summary")
+        _add_body_paragraph(doc, draft.profile_text, size=10)
+
+    # --- 4. Technical Skills ---
+    if draft.skills:
+        _add_heading(doc, "Technical Skills")
+        for cat in draft.skills:
+            if not cat.skills:
+                continue
+            skills_line = ", ".join(cat.skills)
+            sp = doc.add_paragraph()
+            sp.space_before = Pt(0)
+            sp.space_after = Pt(1)
+            sp.paragraph_format.line_spacing = 1.0
+            hrun = sp.add_run(cat.heading + ": ")
+            hrun.bold = True
+            hrun.font.size = Pt(10)
+            hrun.font.name = "Calibri"
+            srun = sp.add_run(skills_line)
+            srun.font.size = Pt(10)
+            srun.font.name = "Calibri"
+
+    # --- 5. Professional Experience ---
+    if draft.experience:
+        _add_heading(doc, "Professional Experience")
+        for role in draft.experience:
+            # Role header line: Title | Employer | Location | Dates
+            rp = doc.add_paragraph()
+            rp.space_before = Pt(8)
+            rp.space_after = Pt(1)
+            rp.paragraph_format.line_spacing = 1.0
+
+            title_run = rp.add_run(role.job_title)
+            title_run.bold = True
+            title_run.font.size = Pt(11)
+            title_run.font.name = "Calibri"
+
+            if role.employer:
+                emp_run = rp.add_run(f" | {role.employer}")
+                emp_run.font.size = Pt(11)
+                emp_run.font.name = "Calibri"
+
+            if role.location:
+                loc_run = rp.add_run(f" | {role.location}")
+                loc_run.font.size = Pt(11)
+                loc_run.font.name = "Calibri"
+
+            start = _format_date(role.start_date)
+            end = _format_date(role.end_date)
+            date_run = rp.add_run(f" | {start} - {end}")
+            date_run.font.size = Pt(11)
+            date_run.font.name = "Calibri"
+            date_run.italic = True
+
+            # Bullets
+            for bullet in role.bullets:
+                _add_bullet(doc, bullet.text, size=10, space_after=1)
+
+    # --- 6. Education ---
+    if draft.education:
+        _add_heading(doc, "Education")
+        for edu in draft.education:
+            ep = doc.add_paragraph()
+            ep.space_after = Pt(2)
+            ep.paragraph_format.line_spacing = 1.0
+
+            qual = edu.get("qualification", "")
+            inst = edu.get("institution", "")
+            loc = edu.get("location", "")
+            year = edu.get("year", "")
+
+            if qual:
+                eq_run = ep.add_run(qual)
+                eq_run.bold = True
+                eq_run.font.size = Pt(10)
+                eq_run.font.name = "Calibri"
+
+            parts = []
+            if inst:
+                parts.append(inst)
+            if loc:
+                parts.append(loc)
+            if year:
+                parts.append(str(year))
+
+            if parts:
+                inst_run = ep.add_run(" — " + ", ".join(parts))
+                inst_run.font.size = Pt(10)
+                inst_run.font.name = "Calibri"
+
+    # --- 7. Certifications (if any) ---
+    certifications = draft.education  # Could be extended
+    # Could add a separate certifications field to TailoredCV
+
+    # --- 8. Projects (if any) ---
+    # Could add a projects field to TailoredCV
+
+    if output_path is None:
+        output_path = "output/tailored_cv.docx"
+
+    doc.save(output_path)
+    return output_path
+
+
+def render_to_pdf(docx_path: str, pdf_path: str | None = None) -> str:
+    """Convert DOCX to text-based PDF using LibreOffice (if available).
+
+    Returns the PDF path.
+    """
+    import subprocess
+    from pathlib import Path
+
+    if pdf_path is None:
+        pdf_path = str(Path(docx_path).with_suffix(".pdf"))
+
+    try:
+        # Use LibreOffice headless conversion
+        result = subprocess.run(
+            ["libreoffice", "--headless", "--convert-to", "pdf", "--outdir", str(Path(docx_path).parent), docx_path],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if result.returncode == 0:
+            return pdf_path
+        else:
+            raise RuntimeError(f"LibreOffice conversion failed: {result.stderr}")
+    except FileNotFoundError:
+        raise RuntimeError("LibreOffice not installed. Install with: apt-get install libreoffice")
+    except Exception as e:
+        raise RuntimeError(f"PDF conversion failed: {e}")

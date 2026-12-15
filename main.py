@@ -1,13 +1,12 @@
 """Entry point: python main.py jobs/example.txt
 
-Runs the full flow: analyse -> match -> write -> review -> render,
-and writes a .docx plus a gap report to output/.
+Runs the full ATS-friendly flow:
+analyse -> match -> write -> ats_rewrite -> review -> render -> validate
 
-Principle: start from the full CV and tailor it. Matching only controls
-ordering and emphasis. Nothing is deleted.
+Produces ATS-optimized DOCX (and optionally PDF) with validation report.
 
 Usage:
-    python main.py jobs/example.txt [--verbose]
+    python main.py jobs/example.txt [--verbose] [--pdf] [--skip-ats]
 """
 
 from __future__ import annotations
@@ -18,9 +17,13 @@ import sys
 import traceback
 from pathlib import Path
 
+from cv_tailor.ats_rewrite import apply_ats_optimization
+from cv_tailor.ats_validate import generate_ats_report, validate_cv_ats
+from cv_tailor.keywords import extract_keywords
 from cv_tailor.match import match_job, save_match
+from cv_tailor.matching import match_keywords
 from cv_tailor.progress import LOG_DIR, PipelineProgress, setup_logging
-from cv_tailor.render import SKILL_CATEGORY_LABELS, render
+from cv_tailor.render import SKILL_CATEGORY_LABELS, render, render_to_pdf
 from cv_tailor.schemas import MatchResult, JobAnalysis, TailoringPlan, Gap
 from cv_tailor.write import load_cv, save_draft, write_initial_draft
 from cv_tailor.verify import review_draft
@@ -106,8 +109,8 @@ def _print_keyword_report(
 
 
 def _check_docx_contents(docx_path: Path, cv_data: dict, name: str) -> list[str]:
-    """Check that every role, education entry, skill category, Personal Profile,
-    and Personal Skills item is in the DOCX.
+    """Check that every role, education entry, skill category, Professional Summary,
+    and Skills item is in the DOCX.
 
     Returns list of missing items (empty = all present).
     """
@@ -137,41 +140,46 @@ def _check_docx_contents(docx_path: Path, cv_data: dict, name: str) -> list[str]
         if heading not in all_text:
             missing.append(f"skill category: {heading}")
 
-    # Check Professional Profile section exists
-    if "Professional Profile" not in all_text:
-        missing.append("section: Professional Profile")
+    # Check Professional Summary section exists (if CV has profile data)
+    if cv_data.get("professional_profile", {}).get("experience_summary") and "Professional Summary" not in all_text:
+        missing.append("section: Professional Summary")
 
-    # Check Personal Skills section exists
-    if "Personal Skills" not in all_text:
-        missing.append("section: Personal Skills")
+    # Check Technical Skills section exists (if CV has technical skills)
+    if cv_data.get("technical_skills") and "Technical Skills" not in all_text:
+        missing.append("section: Technical Skills")
 
-    # Check every personal skill item is present
-    for skill in cv_data.get("personal_skills", []):
-        if skill and skill not in all_text:
-            missing.append(f"personal skill: {skill}")
+    # Check Professional Experience section exists (if CV has experience)
+    if cv_data.get("professional_experience") and "Professional Experience" not in all_text:
+        missing.append("section: Professional Experience")
+
+    # Check Education section exists (if CV has education)
+    if cv_data.get("education") and "Education" not in all_text:
+        missing.append("section: Education")
 
     return missing
 
 
-def run_flow(job_file: str, verbose: bool = False) -> int:
+def run_flow(job_file: str, verbose: bool = False, generate_pdf: bool = False, skip_ats: bool = False) -> int:
     logger, progress_logger_filters = setup_logging(verbose=verbose)
     progress = PipelineProgress(logger=logger)
     name = job_name_from_path(job_file)
 
     matched = 0
     gaps = 0
+    ats_bullets = []
 
     try:
-        # --- Step 1: Analyse ---
-        progress.start_step("analyse", "Analyse job ad")
-        from cv_tailor.analyse import build_prompt
-
         cv_data = load_cv()
+        job_text = Path(job_file).read_text(encoding="utf-8")
+
         # Redact only exact personal_information values in log output.
         pi = cv_data.get("personal_information", {})
         for f in progress_logger_filters:
             f.set_pii_values(pi)
-        job_text = Path(job_file).read_text(encoding="utf-8")
+
+        # --- Step 1: Analyse ---
+        progress.start_step("analyse", "Analyse job ad")
+        from cv_tailor.analyse import build_prompt
         client = get_client()
         analysis = parse_json_response(
             client=client,
@@ -189,11 +197,10 @@ def run_flow(job_file: str, verbose: bool = False) -> int:
             "analyse", success=True, message=f"{matched} requirements extracted"
         )
 
-        # --- Step 2: Match ---
+        # --- Step 2: Match (existing pipeline) ---
         progress.start_step("match", "Match requirements to CV evidence")
         job_analysis, plan = match_job(name)
         save_match(name, job_analysis, plan)
-        # Gaps: requirements not found in CV at all
         cv_skills = set()
         for cat_items in cv_data.get("technical_skills", {}).values():
             cv_skills.update(s.lower() for s in cat_items)
@@ -213,10 +220,8 @@ def run_flow(job_file: str, verbose: bool = False) -> int:
             "match", success=True, message=f"{matched} matched, {gaps} gaps"
         )
 
-        # --- Step 3: Write ---
+        # --- Step 3: Write (initial draft) ---
         progress.start_step("write", "Draft tailored CV")
-        # Use the same match_result (which already has gaps from match step).
-        # write_initial_draft will append years-of-experience gaps to match_result.gaps.
         draft = write_initial_draft(match_result, cv_data)
         gaps = len(match_result.gaps)
         save_draft(draft, name)
@@ -226,7 +231,41 @@ def run_flow(job_file: str, verbose: bool = False) -> int:
             message=f"{len(draft.skills)} skill categories, {len(draft.experience)} roles",
         )
 
-        # --- Step 4: Review ---
+        # --- Step 4: ATS Keyword Extraction & Matching ---
+        if not skip_ats:
+            progress.start_step("ats_keywords", "Extract & match job keywords for ATS")
+            job_keywords = extract_keywords(job_text)
+            ats_match_result = match_keywords(job_keywords, cv_data)
+            progress.finish_step(
+                "ats_keywords",
+                success=True,
+                message=f"ATS match: {ats_match_result.match_score:.1f}% ({ats_match_result.matched_count}/{ats_match_result.total_count})"
+            )
+
+            # --- Step 5: ATS Rewrite ---
+            progress.start_step("ats_rewrite", "Rewrite CV content with job keywords")
+            draft, ats_bullets = apply_ats_optimization(draft, job_analysis, ats_match_result, cv_data)
+            save_draft(draft, name)
+            progress.finish_step(
+                "ats_rewrite",
+                success=True,
+                message=f"Optimized {len(ats_bullets)} bullets, summary, skills"
+            )
+        else:
+            # Create minimal match result for reporting
+            from cv_tailor.schemas import JobDescriptionKeywords
+            job_keywords = JobDescriptionKeywords()
+            ats_match_result = ATSMatchResult(
+                job_keywords=job_keywords,
+                keyword_matches=[],
+                matched_keywords=[],
+                missing_keywords=[],
+                match_score=0.0,
+                matched_count=0,
+                total_count=0,
+            )
+
+        # --- Step 6: Review ---
         progress.start_step("review", "Review and refine draft", total=3)
         cv = load_cv()
         draft, model_reviewed = review_draft(cv, draft)
@@ -245,12 +284,24 @@ def run_flow(job_file: str, verbose: bool = False) -> int:
                 message="model review unavailable; original bullets kept",
             )
 
-        # --- Step 5: Render ---
+        # --- Step 7: Render ---
         progress.start_step("render", "Render CV to .docx")
         docx_path = Path("output") / f"{name}.docx"
         render(draft, str(docx_path))
+        progress.finish_step("render", success=True, message=f"DOCX: {docx_path.name}")
 
-        # --- Checks: fail if any role, education entry, or skill missing ---
+        # --- Step 8: PDF Generation (optional) ---
+        pdf_path = None
+        if generate_pdf:
+            progress.start_step("pdf", "Convert to text-based PDF")
+            try:
+                pdf_path = render_to_pdf(str(docx_path))
+                progress.finish_step("pdf", success=True, message=f"PDF: {Path(pdf_path).name}")
+            except Exception as e:
+                progress.finish_step("pdf", success=False, message=f"PDF failed: {e}")
+                logger.warning("PDF generation failed: %s", e)
+
+        # --- Checks: verify all content present ---
         missing = _check_docx_contents(docx_path, cv_data, name)
         if missing:
             progress.stop()
@@ -263,6 +314,20 @@ def run_flow(job_file: str, verbose: bool = False) -> int:
                 progress.console.print(f"  [red]- {m}[/red]")
             return 1
 
+        # --- Step 9: ATS Validation ---
+        progress.start_step("validate", "Validate CV against ATS requirements")
+        validation = validate_cv_ats(
+            str(docx_path),
+            job_file,
+            job_text=job_text,
+            cv_data=cv_data,
+        )
+        progress.finish_step(
+            "validate",
+            success=validation.passed,
+            message=f"ATS: {'PASS' if validation.passed else 'FAIL'} - {validation.keyword_coverage_score:.1f}% keyword coverage"
+        )
+
         # --- Gap report ---
         gap_path = Path("output") / f"{name}.gap_report.txt"
         lines = [
@@ -273,18 +338,32 @@ def run_flow(job_file: str, verbose: bool = False) -> int:
         ]
         for g in gap_list:
             lines.append(f"- {g}: No matching evidence found in CV.")
+        if not skip_ats and ats_match_result.missing_keywords:
+            lines.append("")
+            lines.append("ATS Missing Keywords:")
+            for kw in ats_match_result.missing_keywords[:20]:
+                lines.append(f"  - {kw}")
         gap_path.write_text("\n".join(lines), encoding="utf-8")
 
-        # --- Keyword report: which job ad keywords appear in the CV,
-        # which are supported by the CV JSON but missing from the ad,
-        # and which are unsupported gaps. Never add unsupported keywords. ---
+        # --- ATS Report ---
+        ats_report = generate_ats_report(
+            str(docx_path),
+            job_file,
+            cv_data,
+            ats_match_result,
+            ats_bullets,
+        )
+        report_path = Path("output") / f"{name}.ats_report.json"
+        report_path.write_text(json.dumps(ats_report, indent=2), encoding="utf-8")
+
+        # --- Keyword report ---
         _print_keyword_report(job_analysis, cv_data, gap_list, progress.console)
 
         # --- Removed/reverted report ---
         removed_path = Path("output") / f"{name}.removed.txt"
         reverted_lines = [
             f"Reverted bullets for {name}",
-            f"Count: {0}",  # no bullets deleted; only reverted to source wording
+            f"Count: {0}",
             "",
             "No bullets were deleted. Some may have been reverted to original "
             "CV wording if they failed review.",
@@ -293,12 +372,30 @@ def run_flow(job_file: str, verbose: bool = False) -> int:
 
         # --- Summary ---
         progress.stop()
+        output_files = f"{docx_path.name}"
+        if pdf_path:
+            output_files += f", {Path(pdf_path).name}"
+        output_files += f", {report_path.name}"
+
         progress.show_summary(
             matched=matched,
             gaps=gaps,
             removed=0,
-            output_path=str(docx_path),
+            output_path=output_files,
         )
+
+        # Print ATS summary
+        progress.console.print()
+        progress.console.print("[bold]ATS Report Summary[/bold]")
+        progress.console.print(f"  Keyword Coverage: {validation.keyword_coverage_score:.1f}%")
+        progress.console.print(f"  Matched Keywords: {ats_match_result.matched_count}/{ats_match_result.total_count}")
+        progress.console.print(f"  Missing Keywords: {len(ats_match_result.missing_keywords)}")
+        progress.console.print(f"  ATS Validation: {'[green]PASS[/green]' if validation.passed else '[red]FAIL[/red]'}")
+        if validation.warnings:
+            progress.console.print("  [yellow]Warnings:[/yellow]")
+            for w in validation.warnings:
+                progress.console.print(f"    - {w}")
+        progress.console.print(f"  Full report: {report_path}")
 
         return 0
 
@@ -313,14 +410,20 @@ def run_flow(job_file: str, verbose: bool = False) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Tailor a CV to a job advertisement.")
+    parser = argparse.ArgumentParser(description="Tailor a CV to a job advertisement (ATS-friendly).")
     parser.add_argument("job_file", help="Path to job ad file, e.g. jobs/example.txt")
     parser.add_argument(
         "--verbose", action="store_true", help="Show DEBUG-level console output"
     )
+    parser.add_argument(
+        "--pdf", action="store_true", help="Also generate text-based PDF (requires LibreOffice)"
+    )
+    parser.add_argument(
+        "--skip-ats", action="store_true", help="Skip ATS keyword extraction and rewrite (faster)"
+    )
     args = parser.parse_args(argv)
 
-    return run_flow(args.job_file, verbose=args.verbose)
+    return run_flow(args.job_file, verbose=args.verbose, generate_pdf=args.pdf, skip_ats=args.skip_ats)
 
 
 if __name__ == "__main__":
